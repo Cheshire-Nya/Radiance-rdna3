@@ -123,6 +123,7 @@
 #include <type_traits>
 
 int r3dh_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain);   /* r3dh_moe_gemv.hip */
+int r3dh_moe_i8a8_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls); /* r3dh_moe_gemv.hip */
 
 namespace {
 
@@ -303,6 +304,33 @@ __device__ __forceinline__ void moeq_stage_i8(uint16_t* __restrict__ lds, uint32
     }
 }
 
+/* The int8 experts' form (W4 5) keeps both operands as int8 bytes in LDS and multiplies them with
+ * gfx11's integer WMMA: a staged row is FKP bytes plus 16 (16-byte aligned for the fragment's
+ * ds_read_b128, 36 dwords a row at FKP 128, so the two-way conflict of the f16 pitch), and a
+ * fragment is lane (l & 15)'s sixteen bytes at k. The i32 sums of a 128-wide pass are exact, and
+ * so were the f16 path's: codes times 2^-8 each, their products 2^-16 times an integer under 2^21
+ * a pass, every partial sum exact in f32. moeq_i8_raw gives the f16 path's value, so the fold and
+ * the output bytes are unchanged; the f16 path cost two VALU an element to stage and twice the
+ * LDS bytes. */
+constexpr uint32_t moeq_pitch8(uint32_t fkp) { return fkp + 16u; }
+template <uint32_t P8, uint32_t ND>
+__device__ __forceinline__ void moeq_stage_b8(uint16_t* __restrict__ lds, uint32_t row, uint32_t k0,
+                                              const uint32_t (&w)[ND]) {
+    static_assert(ND % 4u == 0, "whole 16-byte stores");
+    uint8_t* p = (uint8_t*)lds + (size_t)row * P8 + k0;
+#pragma unroll
+    for (uint32_t i = 0; i < ND / 4u; ++i)
+        *(v4u*)(p + 16u * i) = v4u{ w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3] };
+}
+typedef int moeq_v4i __attribute__((ext_vector_type(4)));
+typedef int moeq_v8i __attribute__((ext_vector_type(8)));
+template <uint32_t P8>
+__device__ __forceinline__ moeq_v4i moeq_frag8(const uint16_t* __restrict__ lds, uint32_t row0,
+                                               uint32_t ks, uint32_t lane) {
+    return *(const moeq_v4i*)((const uint8_t*)lds + (size_t)(row0 + (lane & 15u)) * P8 + ks);
+}
+__device__ __forceinline__ float moeq_i8_raw(int s) { return (float)s * 0x1p-16f; }
+
 /* The w4nl codes of 32 K elements (four packed dwords, moeq_w4_expand's order: dword i holds
  * elements 8i..8i+3 in its low nibbles and 8i+4..8i+7 in its high ones) straight to f16 at (row,
  * k0). `tab` is moeq_nl_tab's: the eight magnitudes' f16 high bytes in v[0..1] and low bytes in
@@ -399,11 +427,15 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                                    "scale note at the K loop");
     static_assert(!ES || HC == 1u, "the decode grid's block is one column group wide");
     constexpr uint32_t kPitch = moeq_pitch(FKP);
+    constexpr bool kI8 = W4 == 5;
+    static_assert(!kI8 || kSubT == 1u, "the int8 experts' form is one scale group a block");
+    constexpr uint32_t kP8 = moeq_pitch8(FKP);
+    constexpr uint32_t kLdsRow = kI8 ? kP8 / 2u : kPitch / 2u;
     /* Passes in flight: the K loop's register ring (see the pipelining note at the loop). */
     constexpr uint32_t kPD = WM > 1u ? 1u : 2u;
 
-    __shared__ uint16_t s_a[FM * (kPitch / 2u)];
-    __shared__ uint16_t s_b[FN * (kPitch / 2u)];
+    __shared__ alignas(16) uint16_t s_a[FM * kLdsRow];
+    __shared__ alignas(16) uint16_t s_b[FN * kLdsRow];
     __shared__ int32_t  s_tok[FM];
     /* The pass's scales: one per activation row, and one per weight column (w4) or one for the
      * block (fp8), for each 128-wide block of the pass. See "the scales ride with the tile" at the
@@ -419,7 +451,9 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
     const uint32_t wgm = wave / WGN, wgn = wave % WGN;
     /* With ES the x axis is (tile, run) with run minor, so a tile's blocks, which share activation
      * rows, land on neighbouring CUs. */
-    const uint32_t jrun = ES ? (blockIdx.x % FM) : 0u;
+    const uint32_t bx = map ? blockIdx.y : blockIdx.x, by = map ? blockIdx.x : blockIdx.y;
+    const uint32_t gy = map ? gridDim.x : gridDim.y;
+    const uint32_t jrun = ES ? (bx % FM) : 0u;
 
     /* The block's rows and, where the prologue knows it, its expert. With the map (the run-aligned
      * form) entry `blockIdx.x` is (expert, first row) and the block serves only that run, up to the
@@ -427,12 +461,12 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
     uint32_t r0, rN;
     bool tail = false;
     if constexpr (ES) {
-        r0 = (blockIdx.x / FM) * FM;
+        r0 = (bx / FM) * FM;
         if (r0 >= T) return;
         rN = (r0 + FM < T) ? (r0 + FM) : T;
     } else if (map) {
-        if (blockIdx.x >= map[0]) return;
-        const uint32_t* ent = map + 1 + 2 * blockIdx.x;
+        if (bx >= map[0]) return;
+        const uint32_t* ent = map + 1 + 2 * bx;
         r0 = ent[1];
         tail = ent[0] == kMapTail;
         rN = (r0 + FM < T) ? (r0 + FM) : T;
@@ -442,13 +476,13 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
             rN = (r0 + FM < al_end) ? (r0 + FM) : al_end;
         }
     } else {
-        r0 = blockIdx.x * FM;
+        r0 = bx * FM;
         if (r0 >= T) return;
         rN = (r0 + FM < T) ? (r0 + FM) : T;
     }
 
     /* The column groups a block covers in turn (HC above). */
-    const uint32_t hcn = HC == 1u ? 1u : (N / FN + gridDim.y - 1u) / gridDim.y;
+    const uint32_t hcn = HC == 1u ? 1u : (N / FN + gy - 1u) / gy;
 
     /* The map's tail block: it owns no run, only the rows past the live count (dropped slots, or
      * protected experts' rows their own GEMM writes afterwards). No LDS, so it leaves at once. */
@@ -456,7 +490,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
         const uint32_t live = (uint32_t)off[n_expert];
 #pragma unroll 1
         for (uint32_t h = 0; h < hcn; ++h) {
-            const uint32_t n0 = (blockIdx.y * hcn + h) * FN;
+            const uint32_t n0 = (by * hcn + h) * FN;
             for (uint32_t r = (r0 > live ? r0 : live); r < rN; ++r)
                 for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
                     Y[(size_t)r * y_ld + n0 + c] = 0;
@@ -525,7 +559,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
      * still a race). With the map the tail entry owns them; the row grid has no such block, so it
      * zeroes them here (see the per-column-group pass below, which the aligned form's halves need). */
     if constexpr (ES) {
-        const uint32_t n0 = blockIdx.y * FN;
+        const uint32_t n0 = by * FN;
         if (jrun == 0)
             for (uint32_t r = (r0 > live ? r0 : live); r < rN; ++r)
                 for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
@@ -600,7 +634,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
             rs_end = (uint32_t)off[e_sel + 1];
         }
     } else if (map) {
-        e_sel = map[1 + 2 * blockIdx.x];
+        e_sel = map[1 + 2 * bx];
     } else {
         uint32_t lo = 0, hi = n_expert;
         while (lo + 1 < hi) {
@@ -635,7 +669,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
      * tokens are shared. */
 #pragma unroll 1
     for (uint32_t hcol = 0; hcol < hcn; ++hcol) {
-        const uint32_t n0 = (blockIdx.y * hcn + hcol) * FN;
+        const uint32_t n0 = (by * hcn + hcol) * FN;
         if (n0 >= N) break;
         const uint32_t part = n0 / fy, j0 = n0 - part * fy;
 
@@ -708,6 +742,11 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
              * and the fold. */
             const bool wlive = ES || (r0 + wgm * WM * 16 < re);
             v8f raw[WM][WN], out[WM][WN];
+            moeq_v8i rawi[kI8 ? WM : 1][kI8 ? WN : 1];
+#pragma unroll
+            for (uint32_t i = 0; i < (kI8 ? WM : 1u); ++i)
+#pragma unroll
+                for (uint32_t j = 0; j < (kI8 ? WN : 1u); ++j) rawi[i][j] = moeq_v8i(0);
             /* The other scale groups' accumulators (`raw` is the first's). Each starts fresh at its
              * group's first WMMA, so none is zeroed. */
             v8f rx[kSubT > 1 ? kSubT - 1 : 1][kSubT > 1 ? WM : 1][kSubT > 1 ? WN : 1];
@@ -838,7 +877,8 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                     uint32_t w[kSeg / 4u];
 #pragma unroll
                     for (uint32_t x = 0; x < kSeg / 4u; ++x) w[x] = aok[p] ? apre[sl][p].d[x] : 0u;
-                    if (ai8) moeq_stage_i8<kPitch>(s_a, r, sk, w);
+                    if constexpr (kI8) moeq_stage_b8<kP8>(s_a, r, sk, w);
+                    else if (ai8) moeq_stage_i8<kPitch>(s_a, r, sk, w);
                     else     moeq_stage<kPitch>(s_a, r, sk, w);
                 }
 #pragma unroll
@@ -862,7 +902,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                         for (uint32_t x = 0; x < kSeg / 4u; ++x)
                             o[x] = bok[p] ? bpre[sl][p].d[x] : 0u;
                     }
-                    if constexpr (W4 == 5) moeq_stage_i8<kPitch>(s_b, r, sk, o);
+                    if constexpr (W4 == 5) moeq_stage_b8<kP8>(s_b, r, sk, o);
                     else                   moeq_stage<kPitch>(s_b, r, sk, o);
                 }
                 if (tid < FM) {
@@ -900,6 +940,23 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                  * above already covers it. */
                 auto kstep = [&](auto nmc, uint32_t ks, v8f (&acc)[WM][WN], bool fresh) {
                     constexpr uint32_t NM = decltype(nmc)::value;
+                    if constexpr (kI8) {
+                        (void)acc; (void)fresh;
+                        moeq_v4i ai[NM], bi[WN];
+#pragma unroll
+                        for (uint32_t i = 0; i < NM; ++i)
+                            ai[i] = moeq_frag8<kP8>(s_a, (wgm * WM + i) * 16, ks, lane);
+#pragma unroll
+                        for (uint32_t j = 0; j < WN; ++j)
+                            bi[j] = moeq_frag8<kP8>(s_b, (wgn * WN + j) * 16, ks, lane);
+#pragma unroll
+                        for (uint32_t i = 0; i < NM; ++i)
+#pragma unroll
+                            for (uint32_t j = 0; j < WN; ++j)
+                                rawi[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                    true, ai[i], true, bi[j], rawi[i][j], false);
+                        return;
+                    }
                     v16hf af[NM], bf[WN];
 #pragma unroll
                     for (uint32_t i = 0; i < NM; ++i)
@@ -1019,8 +1076,13 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                             for (uint32_t j = 0; j < WN; ++j)
 #pragma unroll
                                 for (uint32_t t = 0; t < 8; ++t) {
-                                    out[i][j][t] += raw[i][j][t] * wsj[j] * asv[0][i][t];
-                                    raw[i][j][t] = 0.0f;
+                                    if constexpr (kI8) {
+                                        out[i][j][t] += moeq_i8_raw(rawi[i][j][t]) * wsj[j] * asv[0][i][t];
+                                        rawi[i][j][t] = 0;
+                                    } else {
+                                        out[i][j][t] += raw[i][j][t] * wsj[j] * asv[0][i][t];
+                                        raw[i][j][t] = 0.0f;
+                                    }
                                 }
                     } else {
                         const float ws = s_ws[0];
@@ -1070,7 +1132,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
 template <int W4, bool ES, uint32_t NTL, uint32_t WGN, uint32_t HC, uint32_t FKP, uint32_t MTP = 2,
           uint32_t WMP = 1, class CH = HaloUnchained>
 __global__ __launch_bounds__((ES ? 1u : MTP / WMP) * WGN * kWave)
-__attribute__((amdgpu_waves_per_eu(!ES && MTP >= 4u && W4 != 3 ? MTP / WMP * WGN / 2u : 1u)))
+__attribute__((amdgpu_waves_per_eu(!ES && MTP >= 4u && W4 != 3 ? (W4 == 5 && NTL == 4u && WMP == 1u ? 6u : MTP / WMP * WGN / 2u) : 1u)))
 void moe_gemm_q_kernel(
     const uint8_t* __restrict__ Aq, const float* __restrict__ As,
     const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
@@ -1429,6 +1491,7 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                           a->scratch && a->scratch_bytes >= mapneed)
                              ? (const uint32_t*)a->scratch : nullptr;
     auto go = [&](auto kern, dim3 grid, dim3 block, const uint32_t* m) {
+        if (m) grid = dim3(grid.y, grid.x, grid.z);
         return R3DH_EMIT(stream, kern, grid, block, 0,
                          (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                          (const int32_t*)sorted->data, (const int32_t*)off->data,
@@ -1450,6 +1513,11 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         if constexpr (W4 == 2)
             if (form == 0 && g_moe_down_dec_pin == 0 && ncls == 2) {
                 const int grc = r3dh_moe_w4nl_gemv(a, stream, chain);
+                if (grc != RAD_E_UNSUPPORTED) return grc;
+            }
+        if constexpr (W4 == 5)
+            if (form == 0 && g_moe_down_dec_pin == 0) {
+                const int grc = r3dh_moe_i8a8_gemv(a, stream, chain, ncls);
                 if (grc != RAD_E_UNSUPPORTED) return grc;
             }
         /* The sorted operand's decode kernel: one block a run tile, G column tiles of output. */
@@ -1553,7 +1621,19 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                         dim3(gx, W4 == 0 ? 1u : (unsigned)(N / (2 * kPrefillCols))),
                         dim3(2 * kAT * kWave), map);
             } else if (wide_n) {
-                if (map)
+                if constexpr (W4 == 5) {
+                    if (map && K >= 8 * (long long)kFK) {
+                        const unsigned gy_gu = (ny >= 4u && (ny & 3u) == 0u) ? (ny / 4u) : ny;
+                        rc = go(&moe_gemm_q_kernel<5, false, 4, 2, 2, kFK, kAT, 1>, dim3(gx, gy_gu),
+                                dim3(2 * kAT * kWave), map);
+                    } else if (map) {
+                        rc = go(&moe_gemm_q_kernel<5, false, 8, 4, 1, kFK, kAT, 2>, dim3(gx, nyw),
+                                dim3(2 * kAT * kWave), map);
+                    } else {
+                        rc = go(&moe_gemm_q_kernel<5, false, 8, 4, 1, kFK>, dim3(nrow, nyw),
+                                dim3(8 * kWave), map);
+                    }
+                } else if (map)
                     rc = go(&moe_gemm_q_kernel<W4, false, 8, 4, 1, kFK, kAT, 2>, dim3(gx, nyw),
                             dim3(2 * kAT * kWave), map);
                 else
@@ -1614,6 +1694,9 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
     constexpr uint32_t kSub = W4 == 3 ? 4u : (W4 == 2 || W4 == 4) ? 2u : 1u;
     constexpr uint32_t NPT = kMaxExpert / NTHR;
     constexpr uint32_t kPitch = moeq_pitch(kFK);
+    constexpr bool kI8 = W4 == 5;
+    constexpr uint32_t kP8 = moeq_pitch8(kFK);
+    constexpr uint32_t kLdsRow = kI8 ? kP8 / 2u : kPitch / 2u;
     static_assert(kMaxExpert % NTHR == 0, "the offsets divide over the block's threads");
     static_assert(kFK % (kSub * 16u) == 0, "a scale group is whole WMMA K steps");
     static_assert(FM + FN <= NTHR, "a thread stages each row's and each column's scale");
@@ -1622,8 +1705,8 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
     const bool ai8 = (mode & kModeAi8) != 0u;
     const uint32_t agsh = (mode & kModeAg2) ? 1u : 0u;
 
-    __shared__ uint16_t s_a[FM * (kPitch / 2u)];
-    __shared__ uint16_t s_b[FN * (kPitch / 2u)];
+    __shared__ alignas(16) uint16_t s_a[FM * kLdsRow];
+    __shared__ alignas(16) uint16_t s_b[FN * kLdsRow];
     __shared__ float    s_as[FM];
     __shared__ float    s_ws[kSub * FN];
     __shared__ uint32_t s_rc[NTHR / kWave];
@@ -1813,6 +1896,7 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
     };
 
     v8f raw = v8f(0.f), out = v8f(0.f);
+    moeq_v8i rawi = moeq_v8i(0);
     /* The other scale groups' accumulators at W4 2 to 4; each starts fresh at its group's first
      * WMMA, so none is zeroed. */
     v8f rx[kSub > 1 ? kSub - 1 : 1];
@@ -1825,7 +1909,8 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
         for (uint32_t q = 0; q < kAP; ++q) {
             const uint32_t r = sn + q * kRPP;
             if (r >= FM) continue;
-            if (ai8) moeq_stage_i8<kPitch>(s_a, r, sk, apre[q].d);
+            if constexpr (kI8) moeq_stage_b8<kP8>(s_a, r, sk, apre[q].d);
+            else if (ai8) moeq_stage_i8<kPitch>(s_a, r, sk, apre[q].d);
             else     moeq_stage<kPitch>(s_a, r, sk, apre[q].d);
         }
 #pragma unroll
@@ -1837,7 +1922,7 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
                 moeq_w5_expand(bpre[q].d, spre[q], tab.v, o);
                 moeq_stage<kPitch>(s_b, r, sk, o);
             } else if constexpr (W4 == 5) {
-                moeq_stage_i8<kPitch>(s_b, r, sk, bpre[q].d);
+                moeq_stage_b8<kP8>(s_b, r, sk, bpre[q].d);
             } else if constexpr (W4) {
                 if (nl) {
                     const uint32_t (&w4)[4] = *(const uint32_t (*)[4])bpre[q].d;
@@ -1871,6 +1956,13 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
 
         /* moe_gemm_q_kernel's K step and fold at one M tile by one N tile a wave. */
         auto kstep = [&](uint32_t ks, v8f& acc, bool fresh = false) {
+            if constexpr (kI8) {
+                (void)acc; (void)fresh;
+                const moeq_v4i ai = moeq_frag8<kP8>(s_a, 0, ks, lane);
+                const moeq_v4i bi = moeq_frag8<kP8>(s_b, wave * 16, ks, lane);
+                rawi = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ai, true, bi, rawi, false);
+                return;
+            }
             const v16hf af = moeq_frag<kPitch>(s_a, 0, ks, lane);
             const v16hf bf = moeq_frag<kPitch>(s_b, wave * 16, ks, lane);
             acc = halo::mma(af, bf, fresh ? v8f(0.f) : acc);
@@ -1908,8 +2000,13 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
                 const float wsj = s_ws[wave * 16 + halo::d_col(lane)];
 #pragma unroll
                 for (uint32_t t = 0; t < 8; ++t) {
-                    out[t] += raw[t] * wsj * as[t];
-                    raw[t] = 0.0f;
+                    if constexpr (kI8) {
+                        out[t] += moeq_i8_raw(rawi[t]) * wsj * as[t];
+                        rawi[t] = 0;
+                    } else {
+                        out[t] += raw[t] * wsj * as[t];
+                        raw[t] = 0.0f;
+                    }
                 }
             } else {
                 const float ws = s_ws[0];
@@ -1996,6 +2093,12 @@ int r3dh_moe_blockmap_emit(RadStream s, const int32_t* off, uint32_t n_expert, u
 }
 bool r3dh_moe_in_decode_band(long long T, long long n_expert) {
     return moeq_decode_band(T, n_expert);
+}
+
+extern "C" int r3dh_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s) {
+    const char* wdt = r3dh_gets(a, "dtype");
+    if (!wdt || (std::strcmp(wdt, "i8a8") && std::strcmp(wdt, "i8a8h"))) return R3DH_NO(RAD_E_DTYPE);
+    return moe_gemm_launch<5>(a, s);
 }
 
 extern "C" int64_t r3dh_rad_moe_gemm_w4a8_scratch(const RadArgs* a) { return moeq_map_scratch(a); }

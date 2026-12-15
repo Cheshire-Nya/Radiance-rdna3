@@ -1,0 +1,29 @@
+radtune 2
+machine gfx1100-x2-AMD_Radeon_RX_7900_XTX
+# kernel plugin choice us measured geometry
+ar_gather_2rank libr3d acq=1,drain=3,nblocks=4,nthreads=256,ts_min=262144 11.199750 2026-12-15T12:24:19Z dtype=f32 numel=3584 row=64 world_size=2
+ar_oneshot_2rank_exact libr3d acq=1,drain=3,nblocks=8,nthreads=1024,ts_min=131072 33.671875 2026-12-15T12:23:57Z dtype=bf16 exact=1 numel=131072 world_size=2
+ar_oneshot_2rank_exact libr3d acq=0,drain=3,nblocks=16,nthreads=1024,ts_min=131072 640.728625 2026-12-15T12:23:28Z dtype=bf16 exact=1 numel=4194304 world_size=2
+ar_oneshot_2rank_exact libr3d acq=0,drain=3,nblocks=16,nthreads=1024,ts_min=262144 91.465812 2026-12-15T12:23:02Z dtype=bf16 exact=1 numel=524288 world_size=2
+ar_oneshot_2rank_exact libr3d acq=0,drain=3,nblocks=2,nthreads=512,ts_min=16384 9.400313 2026-12-15T12:22:59Z dtype=bf16 exact=1 numel=8192 world_size=2
+ar_oneshot_2rank_wht6 libr3d acq=1,drain=1,nblocks=0,nthreads=512,ts_min=262144 312.529000 2026-12-15T12:23:52Z dtype=bf16 exact=0 min_bytes=131072 numel=4194304 world_size=2
+ar_oneshot_2rank_wht6 libr3d acq=0,drain=1,nblocks=24,nthreads=256,ts_min=0 54.702000 2026-12-15T12:23:32Z dtype=bf16 exact=0 min_bytes=131072 numel=524288 world_size=2
+ar_oneshot_2rank_wht6 libr3d acq=0,drain=3,nblocks=4,nthreads=256,ts_min=131072 10.929125 2026-12-15T12:23:30Z dtype=bf16 exact=0 min_bytes=131072 numel=8192 world_size=2
+gemm_nt_bf16_m16_halo libr3d mb=4,npw=2,nt=0,sk=8,wv=1 4.408875 2026-12-15T12:23:53Z K=2048 M=16 N=1 dtype=bf16
+gemm_nt_bf16_m16_halo libr3d mb=0,npw=2,nt=1,sk=4,wv=1 6.145875 2026-12-15T12:23:52Z K=2048 M=16 N=256 dtype=bf16
+gemm_nt_bf16_m16_halo libr3d mb=2,npw=2,nt=1,sk=8,wv=4 4.789562 2026-12-15T12:23:28Z K=2048 M=16 N=32 dtype=bf16
+gemm_nt_bf16_m16_halo libr3d mb=0,npw=4,nt=1,sk=4,wv=4 7.217125 2026-12-15T12:23:57Z K=2048 M=16 N=512 dtype=bf16
+gemm_nt_bf16_m16_halo libr3d mb=0,npw=1,nt=1,sk=4,wv=2 7.543437 2026-12-15T12:23:55Z K=2048 M=16 N=640 dtype=bf16
+gemm_nt_bf16_m64_halo libr3d mb=0,npw=4,nt=0,sk=16,wv=1 7.419625 2026-12-15T12:23:54Z K=2048 M=2048 N=1 dtype=bf16
+gemm_nt_bf16_m64_halo libr3d mb=1,npw=1,nt=0,sk=8,wv=2 9.519750 2026-12-15T12:23:29Z K=2048 M=2048 N=32 dtype=bf16
+gemm_nt_bf16_m64_halo libr3d mb=0,npw=4,nt=0,sk=8,wv=1 5.370188 2026-12-15T12:24:20Z K=2048 M=56 N=256 dtype=bf16
+gemm_nt_bf16_m64_halo libr3d mb=1,npw=2,nt=1,sk=0,wv=1 4.383312 2026-12-15T12:23:54Z K=2048 M=64 N=1 dtype=bf16
+gemm_nt_bf16_m64_halo libr3d mb=1,npw=4,nt=1,sk=8,wv=1 5.399625 2026-12-15T12:23:53Z K=2048 M=64 N=256 dtype=bf16
+gemm_nt_bf16_m64_halo libr3d mb=0,npw=1,nt=1,sk=16,wv=1 4.892625 2026-12-15T12:23:28Z K=2048 M=64 N=32 dtype=bf16
+gemm_nt_bf16_m64_halo libr3d mb=0,npw=4,nt=1,sk=16,wv=1 7.050937 2026-12-15T12:23:58Z K=2048 M=64 N=512 dtype=bf16
+gemm_nt_bf16_m64_halo libr3d mb=0,npw=4,nt=1,sk=16,wv=1 7.381500 2026-12-15T12:23:56Z K=2048 M=64 N=640 dtype=bf16
+gemm_nt_bf16_tiled_halo libr3d tile=2 41.169000 2026-12-15T12:23:53Z K=2048 M=2048 N=256 dtype=bf16
+gemm_nt_bf16_tiled_halo libr3d tile=1 70.420687 2026-12-15T12:23:56Z K=2048 M=2048 N=640 dtype=bf16
+gemm_nt_q_w2a8_halo libr3d mb=0,npw=1,nt=0,sk=0,wv=4 131.194813 2026-12-15T12:24:03Z K=2048 M=16 N=124160 dtype=w2a8 group=128
+gemm_nt_q_w2a8_halo libr3d mb=4,npw=2,nt=0,sk=0,wv=1 388.978750 2026-12-15T12:24:19Z K=2048 M=56 N=124160 dtype=w2a8 group=128
+rowtopk_bf16 libgeneric nch=0,pt1=2 69.201313 2026-12-15T12:24:19Z M=56 N=124160 R=32 dtype=bf16 vocab_off=0

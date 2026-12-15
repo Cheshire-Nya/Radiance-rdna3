@@ -2086,8 +2086,13 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
                             int64_t window, int base_layer, rad_kvgroup* out) {
     RadKVGroupDecl d{};
     d.kind      = window > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
-    d.dtype     = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
-                      ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
+    {
+        uint32_t dt = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
+                          ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
+        /* libr3d serves windowed h128 drafter attention in bf16 (not i8), and kv_draft is tiny (~91 MiB). */
+        if (window > 0 && dt == (uint32_t)RAD_I8) dt = (uint32_t)RAD_BF16;
+        d.dtype = dt;
+    }
     d.window    = window;
     d.n_head_kv = dg.n_head_kv;
     d.head_dim  = dg.head_dim;

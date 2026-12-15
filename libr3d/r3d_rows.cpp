@@ -2262,6 +2262,11 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "16 (or 8) sorted rows per block, eight (or four) waves of 16 columns; the block walks its expert runs, the padding rows reading the run's first; K % 128 (% 256 at a_group 256), N % 64, a_group 128 or 256; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
     "I8 row-major weight tables with a bf16 w_scale per (row, 128 of K); int8 a with an f32 a_scale per (row, 128 or 256 of K); bf16 y in sorted order; bit-exact against the reference's quant_dot order",
     R3D_PRIO_ONLY, cMoeGemmI8A8, tMoeGemmQW4, NELEM(tMoeGemmQW4), nullptr, nullptr, nullptr, r3d_rad_moe_gemm_i8a8, nullptr, nullptr, nullptr, nullptr, nullptr),
+   ROW_DEV_NOTUNE("moe_gemm_i8a8_halo", "moe_gemm_q", "moe",
+    "libhalo's grouped int8 MoE GEMM + decode GEMV (r3dh_moe_gemm_q.hip + r3dh_moe_gemv.hip), chained on gfx1100",
+    "decode GEMV via v_dot4_i32_i8 up to T <= 8*top_k, chained WMMA & 64-col long-K int8 WMMA above; K % 128 (% 256 at a_group 256), N % 64, a_group 128 or 256",
+    "I8 row-major weight tables with a bf16 w_scale per (row, 128 of K); int8 a with an f32 a_scale per (row, 128 or 256 of K); bf16 y in sorted order; bit-exact against libref",
+    R3D_PRIO_ONLY + 10, cMoeGemmI8A8, r3dh_rad_moe_gemm_i8a8, r3dh_rad_moe_gemm_w4a8_scratch, nullptr, nullptr, nullptr, nullptr),
   /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
    *
    * The grouped codebook-int4 GEMM against an int8 activation, libhalo's `moe_gemm_w4a8i8` kernels
@@ -3471,6 +3476,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_nt_q_w2a8_halo",
         /* iqr GEMM, m64 and the gated m16 (r3dh_gemm_iqr.hip) */
         "gemm_nt_q_iqr_m64", "gemm_nt_q_gated_iqr_m16",
+        "moe_gemm_i8a8_halo",
         /* moe GEMM over iqr weights (r3dh_moe_gemm_iqr.hip) */
         "moe_gemm_iqr",
         /* the routed w4nl decode GEMM and its router at M <= 64 (r3dh_moe_gemm_q.hip,

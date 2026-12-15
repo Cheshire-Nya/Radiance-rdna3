@@ -1,0 +1,36 @@
+server:
+  host: "0.0.0.0"
+  port: 8080
+  allow-host:
+    - model.cheshirenya.top
+    - hub.cheshirenya.top
+    - 192.168.31.92
+memory:
+  gpu-headroom-mib: 512
+  host-headroom-mib: 1024
+scheduler:
+  load-timeout: 900s
+models:
+  qwen4-35b-uncensored-iq8r:
+    model: /home/xixi/radiance/models/qwen4-35b-a3b-uncensored-iq8r-df2.rad
+    aliases:
+      - default
+      - qwen4
+      - qwen4-35b-a3b-abliterated-ud-q4km
+      - sc117-qwen3.8-flash-next-abliterated-iq3_xxs
+    tp: 2
+    tp-wire: wht6
+    max-num-seqs: 8
+    max-model-len: 524288
+    ngram-placement: ram
+    embedding-placement: vram
+    vision-tower-placement: ram
+    kv-cache-dtype: i8
+    prefix-cache-mib: 10240
+    checkpoint-dtype: f16
+    checkpoint-slots: 48
+    checkpoint-draft-window: true
+    weight-prefetch: off
+    draft-window: adaptive
+    max-num-batched-tokens: 2048
+    reasoning-effort-map: {medium: high, max: xhigh}

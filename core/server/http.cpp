@@ -1122,6 +1122,16 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         return httplib::Server::HandlerResponse::Handled;
     });
 
+    /* Always set SO_REUSEADDR so switching from another server (e.g. Strata) while sockets
+     * remain in TIME_WAIT does not fail bind() with EADDRINUSE (cpp-httplib defaults to
+     * SO_REUSEPORT only on Linux). */
+    svr.set_socket_options([](socket_t sock) {
+        httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#ifdef SO_REUSEPORT
+        httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEPORT, 1);
+#endif
+    });
+
     /* Bind once: binding a named port and then any port would leave the first socket bound and
      * unused. */
     const int port = o.port == 0 ? svr.bind_to_any_port(o.host.c_str())
