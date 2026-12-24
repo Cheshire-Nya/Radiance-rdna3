@@ -6,7 +6,8 @@ server:
     - hub.cheshirenya.top
     - 192.168.31.92
 memory:
-  gpu-headroom-mib: 512
+  gpu-headroom-mib: 160
+  queue-reserve: 4
   host-headroom-mib: 1024
 scheduler:
   load-timeout: 900s
